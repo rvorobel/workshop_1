@@ -52,7 +52,16 @@ npm test                          # Angular @angular/build:unit-test runner — 
 
 A husky `pre-commit` hook runs `lint-staged` (prettier + `eslint --fix` on staged files).
 
-There is no backend test project. There are no frontend tests yet.
+### Backend integration tests (`LeoHR.Server.IntegrationTests/`)
+
+```bash
+dotnet test LeoHR.Server.IntegrationTests -p:ShouldRunNpmInstall=false
+```
+
+Locally the tests start their own Postgres with Testcontainers (Docker required). When
+`LEOHR_TEST_CONNECTION_STRING` is set, `LeoHrApiFactory` uses that database instead — that is how CI runs them,
+because the GitLab runners can't run Docker inside a job. `-p:ShouldRunNpmInstall=false` stops the client
+`.esproj` from running `npm install`. There are no frontend tests yet.
 
 ## Big-picture architecture
 
@@ -90,9 +99,8 @@ One folder per feature under `Features/`, one service per feature (methods, not 
 controllers, DTO validation via `DataAnnotations`. Slices never reference each other — see rule 3 below
 and `LeoHR.Server/README.md`.
 
-> The server README's section 11 ("throw domain-meaningful exceptions") is outdated. The codebase uses the
-> **FluentResults** Results pattern (rule 6 below): services return `Result`/`Result<T>`, controllers call
-> `.ToActionResult()` from `Shared/Extensions/ResultExtensions.cs`.
+Area-specific rules live in `.claude/rules/` (employee activities, Employee API, email recipients, onboarding
+flow warnings) and load when you work on the matching files.
 
 ### Frontend structure
 
@@ -117,6 +125,16 @@ and `LeoHR.Server/README.md`.
 `dotnet publish` runs the Angular build itself (via the `.esproj` project reference) and emits the SPA into
 `wwwroot/`, so a single ASP.NET process serves both the SPA and `/api`, reverse-proxied by Nginx on EC2.
 CI fails the build on `dotnet format --verify-no-changes`.
+
+The `integration-test` job runs on every MR, `develop` and `master`, against a `postgres:16` job service. The MR is
+the gate: the Test deploy doesn't wait for the job, the Production deploy does. The job has no `retry:`, so a flaky
+test fails the pipeline instead of hiding. Don't switch it to Docker-in-Docker or a mounted Docker socket: both
+need a runner admin change and give every job control of the host.
+
+**Upgrading .NET:** move `Npgsql.EntityFrameworkCore.PostgreSQL`, `EFCore.NamingConventions` and
+`Microsoft.EntityFrameworkCore.Tools` to the matching major version in the same change. A C# version ahead of
+EF Core breaks queries at run time with no build warning (C# 14 binds `array.Contains(x)` to the span overload,
+which EF Core 9 can't translate).
 
 ---
 
@@ -150,9 +168,11 @@ LeoHR.Server/
    - Fix a violation in the MR that meets it.
 4. **`Shared/`** holds cross-cutting infra (DbContexts, email, auth, Employee API) and types used by 2+ slices. Entities live in `Models/Entities/`.
 5. **Register in `Program.cs`** as `AddScoped<IXxx, XxxService>()`. Never forward a `Shared/` interface with `GetRequiredService<…Service>()`.
-6. **Results, not exceptions:** services return `Result`/`Result<T>`; controllers call `.ToActionResult()`.
+6. **Results, not exceptions:** services return `Result`/`Result<T>`; controllers call `.ToActionResult()`. A duplicate resource is always `DuplicateResourceError` → 409; any other broken business rule is `BusinessRuleError` → 400, even one that reads like a duplicate (`OverallActiveSubmittedOnce`). Don't add another error class for 409.
 7. **Audited entities inherit `BaseAuditableEntity`**; never set its fields by hand.
 8. **Comments:** one line for a non-obvious *why*. Never describe UI behaviour.
 9. **HR-editable seed data** goes in raw SQL in a migration's `Up()`, not `HasData` (a later seed change overwrites HR's edits). `HasData` is only for read-only lists.
 10. **API dates are UTC `DateTime`:** every date in a response is a `DateTime` in UTC (ISO 8601 with `Z`); the client converts it to local time for display. Don't return `DateOnly`.
 11. **List endpoints are paged:** take a filter model derived from `BaseFilterModel` (`PageNumber`, `PageSize`) `[FromQuery]` and return `PagedResult<T>` (`Shared/Models/Filter/`). Never return a bare `List<T>`.
+12. **"Today" comes from the browser:** an endpoint that filters or counts relative to today (Overdue, Due today) takes the client's local date as a required `[FromQuery, BindRequired] DateOnly today`. The server runs in UTC, so its own date disagrees with the page's status pills for a few hours after local midnight. `OnboardingTaskFilterModel.Today` predates this rule: it is optional and falls back to the UTC date; don't copy that fallback.
+13. **Employee data is personal data (GDPR):** never put names or emails in logs or error messages; treat logging, exports and new endpoints as sensitive; flag any change that widens who can see employee data.

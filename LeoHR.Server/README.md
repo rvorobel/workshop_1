@@ -375,10 +375,15 @@ Supported `eventType` values (also visible in the OpenAPI document):
 
 - `{employeeName}` comes from the Employee API, not from the caller. Every parameter value is HTML-encoded.
 - `strengths` and `improvementAreas` are lists, one item per line (`\n`); LeoHR renders each as a `<ul>`. An empty level shows as `-`.
-- When the HR manager of an `EnglishLevelChanged` employee is missing, has no email, or matches several active employees
-  by name, the email goes to the employee without CC and a warning is logged.
+- The HR manager is found by the Employee API's `hrManagerId` and must be an active employee. When it isn't
+  (no id, or the manager has left), an `EnglishLevelChanged` email goes to the employee without CC and a warning is logged.
 - The generic `employee_event` email (parameters `{employeeName}`, `{eventType}`, `{eventDescription}`) fails with `400`
-  when the employee has no HR manager, the HR manager's email isn't found, or the name matches several active employees.
+  when the employee's HR manager can't be resolved that way.
+
+The English app (`leo-english-blazor`) has no email code: it calls this endpoint once after its own save, with no
+retry, so if LeoHR is down that email is lost. It sends plain text and LeoHR builds all the HTML. A new English email
+is a new event type and template here, not code in the English app; release LeoHR before the English app starts
+sending it, or the call fails with `400`.
 
 All templates live in `email_templates` and HR can edit them. To add an event type, add a value to `EmployeeEventType` and
 a row to the table above; it uses the generic `employee_event` email unless `NotificationsService` gives it its own.
@@ -428,9 +433,12 @@ If/when validation becomes too complex for attributes, we'll consider FluentVali
 
 ## 11. Error handling
 
-- Throw domain-meaningful exceptions (`NotFoundException`, `FeatureDisabledException`, etc.).
-- A global exception middleware (in `Shared/`) translates them to proper HTTP responses.
-- Services return plain result types or `bool` for found/not-found flags — controllers decide the HTTP shape.
+- Services return FluentResults `Result`/`Result<T>`; controllers call `.ToActionResult()`
+  (`Shared/Extensions/ResultExtensions.cs`), which picks the status code from the first error.
+- `NotFoundError` → 404, `ForbiddenError` → 403, `DuplicateResourceError` → 409 (`errorCode: DUPLICATE_RESOURCE`),
+  `ServiceUnavailableError` → 503, anything else (`BusinessRuleError`) → 400.
+- 409 means a duplicate resource, on every endpoint. A rule that only looks like a duplicate
+  (`OverallActiveSubmittedOnce`, `AlreadyCompletedInLevel`) is a `BusinessRuleError` → 400.
 
 ---
 
