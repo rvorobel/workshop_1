@@ -64,17 +64,17 @@ LeoHR.Server/
 │   │   ├── PromotionsService.cs
 │   │   └── Dto/
 │   │       └── PromotionDto.cs
-│   ├── Employees/
-│   ├── Onboarding/
+│   ├── OnboardingFlows/
 │   ├── EmailTemplates/
 │   └── AppSettings/               ← Same pattern, even for cross-cutting features
-├── Shared/                        ← Everything cross-feature (behavior AND passive types)
-│   ├── Data/                      ← LeoHrDbContext, TimeTrackingDbContext
-│   ├── Employees/                 ← IEmployeeApiClient, IEmployeeLookup (Employee API)
+├── Shared/                        ← Everything cross-feature (behavior AND passive types), by concern
+│   ├── Data/                      ← LeoHrDbContext
+│   ├── Employees/                 ← IEmployeeApiClient, IEmployeeLookup, EmployeeRef (Employee API)
 │   ├── EmployeeActivities/        ← IPromotionActivities (a write the EmployeeActivities slice owns)
-│   ├── Email/                     ← IEmailSender + impl
-│   ├── Auth/                      ← auth helpers
-│   └── Dto/                       ← cross-slice passive DTOs (e.g. EmployeeRef)
+│   ├── Email/                     ← IEmailService, SMTP client, templates
+│   ├── Extensions/Authentication/ ← Policies, claims helpers
+│   ├── Results/Errors/            ← NotFoundError, BusinessRuleError, DuplicateResourceError, ...
+│   └── Models/Filter/             ← BaseFilterModel, PagedResult<T>
 ├── Models/Entities/               ← EF Core entities (shared)
 ├── Migrations/
 ├── Program.cs
@@ -98,7 +98,7 @@ At our size it adds ceremony without value. Everything that isn't a feature slic
 | DbContext, auth, email, caching | `Shared/<Concern>/` |
 | Reading another slice's data | A query on `LeoHrDbContext` in your own service — no interface |
 | A write another slice owns, or a business rule 2+ slices reuse | `Shared/<Concern>/I<Name>.cs`, implemented by a dedicated `<Purpose>Service` in the owning slice — never its main `<Feature>Service` |
-| DTO used by 2+ slices | `Shared/Dto/` |
+| DTO used by 2+ slices | `Shared/<Concern>/` next to the code it belongs to (e.g. `Shared/Employees/EmployeeRef.cs`) |
 
 ---
 
@@ -109,10 +109,9 @@ At our size it adds ceremony without value. Everything that isn't a feature slic
 ```csharp
 public interface IPromotionsService
 {
-    Task<List<PromotionDto>> GetAllAsync();
-    Task<PromotionDto> CreateAsync(CreatePromotionRequest request);
-    Task<PromotionDetailDto?> GetDetailAsync(int id);
-    Task<bool> ToggleStepAsync(int stepId, bool isDone);
+    Task<Result<PagedResult<PromotionDto>>> GetAll(PromotionFilterModel filter);
+    Task<Result<PromotionDto>> Create(CreatePromotionRequest request);
+    Task<Result<PromotionDetailDto>> GetDetail(int id);
 }
 ```
 
@@ -122,19 +121,32 @@ public interface IPromotionsService
 public class PromotionsService(LeoHrDbContext db, IEmployeeLookup employeeLookup)
     : IPromotionsService
 {
-    public async Task<List<PromotionDto>> GetAllAsync()
+    public async Task<Result<PagedResult<PromotionDto>>> GetAll(PromotionFilterModel filter)
     {
-        return await db.Promotions
+        IQueryable<Promotion> query = db.Promotions.OrderByDescending(p => p.Id);
+        int totalCount = await query.CountAsync();
+
+        if (filter.PageSize is > 0)
+        {
+            int pageNumber = filter.PageNumber is > 0 ? filter.PageNumber.Value : 1;
+            query = query.Skip((pageNumber - 1) * filter.PageSize.Value).Take(filter.PageSize.Value);
+        }
+
+        List<PromotionDto> items = await query
             .Select(p => new PromotionDto(p.Id, p.FromRole, p.ToRole))
             .ToListAsync();
+        return Result.Ok(new PagedResult<PromotionDto>(items, totalCount));
     }
 
-    public async Task<PromotionDto> CreateAsync(CreatePromotionRequest req)
+    public async Task<Result<PromotionDto>> Create(CreatePromotionRequest req)
     {
+        if (await employeeLookup.GetByIdAsync(req.EmployeeId) is null)
+            return Result.Fail(new NotFoundError("Employee", req.EmployeeId));
+
         var p = new Promotion { EmployeeId = req.EmployeeId, FromRole = req.FromRole, ToRole = req.ToRole };
         db.Promotions.Add(p);
         await db.SaveChangesAsync();
-        return new PromotionDto(p.Id, p.FromRole, p.ToRole);
+        return Result.Ok(new PromotionDto(p.Id, p.FromRole, p.ToRole));
     }
 
     // ... more methods as new use cases appear
@@ -159,27 +171,36 @@ public record CreatePromotionRequest(
 ```csharp
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class PromotionsController(IPromotionsService service) : ControllerBase
 {
     [HttpGet]
-    public Task<List<PromotionDto>> GetAll() => service.GetAllAsync();
+    public async Task<ActionResult<PagedResult<PromotionDto>>> GetAll([FromQuery] PromotionFilterModel filter)
+    {
+        Result<PagedResult<PromotionDto>> result = await service.GetAll(filter);
+        return result.ToActionResult();
+    }
 
     [HttpPost]
-    public Task<PromotionDto> Create([FromBody] CreatePromotionRequest req) =>
-        service.CreateAsync(req);
+    [Authorize(Policy = nameof(Policies.Manage))]
+    public async Task<ActionResult<PromotionDto>> Create([FromBody] CreatePromotionRequest request)
+    {
+        Result<PromotionDto> result = await service.Create(request);
+        return result.ToActionResult();
+    }
 
     [HttpGet("{id:int}")]
-    public async Task<IActionResult> GetDetail(int id)
+    public async Task<ActionResult<PromotionDetailDto>> GetDetail(int id)
     {
-        var detail = await service.GetDetailAsync(id);
-        return detail is null ? NotFound() : Ok(detail);
+        Result<PromotionDetailDto> result = await service.GetDetail(id);
+        return result.ToActionResult();
     }
 }
 ```
 
 Rules:
 - One controller action per use case.
-- The action only calls the service and returns the result.
+- The action only calls the service and returns `result.ToActionResult()`, which picks the status code (§11).
 - No business logic in controllers.
 
 ---
@@ -191,11 +212,10 @@ In `Program.cs`:
 ```csharp
 builder.Services.AddScoped<IPromotionsService, PromotionsService>();
 builder.Services.AddScoped<IEmployeesService, EmployeesService>();
-builder.Services.AddScoped<IOnboardingService, OnboardingService>();
+builder.Services.AddScoped<IOnboardingFlowsService, OnboardingFlowsService>();
 // one line per feature service
 
 builder.Services.AddScoped<IPromotionActivities, PromotionActivitiesService>();
-builder.Services.AddScoped<IEmailSender, EmailSender>();
 ```
 
 ---
@@ -262,8 +282,8 @@ depending on the owner's whole slice, and it also rules out DI cycles between sl
 ### Example: passive shared DTO
 
 ```csharp
-// Shared/Dto/EmployeeRef.cs
-public record EmployeeRef(string Id, string FirstName, string LastName);
+// Shared/Employees/EmployeeRef.cs
+public record EmployeeRef(string Id, string FirstName, string LastName, string Email /* , ... */);
 ```
 
 No behavior, no DI, just a shape reused by multiple slices.
@@ -288,26 +308,26 @@ Suppose you need `POST /api/promotions/{id}/approve`.
 
 1. **Add method to interface** `Features/Promotions/IPromotionsService.cs`:
     ```csharp
-    Task<bool> ApproveAsync(int id, string approverComment);
+    Task<Result> Approve(int id, string approverComment);
     ```
 2. **Implement** in `PromotionsService.cs`:
     ```csharp
-    public async Task<bool> ApproveAsync(int id, string approverComment)
+    public async Task<Result> Approve(int id, string approverComment)
     {
-        var p = await db.Promotions.FindAsync(id);
-        if (p is null) return false;
+        Promotion? p = await db.Promotions.FindAsync(id);
+        if (p is null) return Result.Fail(new NotFoundError("Promotion", id));
         p.Approve(approverComment);
         await db.SaveChangesAsync();
-        return true;
+        return Result.Ok();
     }
     ```
 3. **Add controller action** in `PromotionsController.cs`:
     ```csharp
     [HttpPost("{id:int}/approve")]
-    public async Task<IActionResult> Approve(int id, [FromBody] ApprovePromotionRequest req)
+    public async Task<ActionResult> Approve(int id, [FromBody] ApprovePromotionRequest req)
     {
-        var ok = await service.ApproveAsync(id, req.Comment);
-        return ok ? NoContent() : NotFound();
+        Result result = await service.Approve(id, req.Comment);
+        return result.ToActionResult();
     }
     ```
 4. **Add the request DTO** in `Features/Promotions/Dto/`:
@@ -469,13 +489,7 @@ Duplicate it — a query stays in each slice that runs it. Only a business rule 
 No. Read its tables directly from `LeoHrDbContext`; for a write, call the `Shared/` interface the owning slice implements on a dedicated `<Purpose>Service` (section 7). An interface forwarded to the owner's main service still counts as calling it.
 
 **Q: Where do DTOs returned to the frontend go?**
-In `Features/<Feature>/Dto/`. If the same DTO is returned by many slices, move it to `Shared/Dto/`.
-
-**Q: Do I still need the top-level `Services/` folder?**
-No. Existing services are being migrated into slices. Don't add new ones there.
-
-**Q: Do I still need `Models/Dto/`?**
-No for slice-specific DTOs — those live in the slice's `Dto/` folder. Yes only if a DTO is genuinely cross-slice; prefer `Shared/Dto/` in that case.
+In `Features/<Feature>/Dto/`. If the same DTO is returned by many slices, move it to `Shared/<Concern>/`.
 
 **Q: When do we split `Shared/` into `Infrastructure/` + `Shared/`?**
 When `Shared/` passes ~15–20 files and the "external adapters vs. passive types" distinction starts mattering. Not yet.

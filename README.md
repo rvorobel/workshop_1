@@ -14,12 +14,11 @@ from `LeoHrDbContext` and writes to them only through the owning slice. Full gui
 [`LeoHR.Server/README.md`](LeoHR.Server/README.md); the enforced rules are in
 [`CLAUDE.md`](CLAUDE.md).
 
-### Two databases
+### Data sources
 
-| Context | Database | Access |
-|---|---|---|
-| `LeoHrDbContext` | PostgreSQL (local Docker in dev) | read/write, snake_case, EF migrations applied on startup |
-| `TimeTrackingDbContext` | external SQL Server (`leobit.database.windows.net`) | **read-only** — `SaveChanges` throws; source of employee and time-report data; needs VPN |
+- **`LeoHrDbContext`** — PostgreSQL (local Docker in dev): read/write, snake_case, EF migrations applied on startup.
+- **Employee API** (`Shared/Employees/`, `EmployeeApi:BaseUrl` in `appsettings.{Environment}.json`) — the source of
+  employee data, read over HTTP with a client-credentials token. LeoHR never writes to it.
 
 `LeoHrDbContext.SaveChangesAsync` fills audit fields (`CreatedAt`/`CreatedById`/`UpdatedAt`/`UpdatedBy`)
 for `BaseAuditableEntity` — never set them by hand. Enum columns use `HasConversion<string>()`, so a
@@ -28,10 +27,11 @@ new enum value needs no migration.
 ### Config, secrets, auth
 
 `appsettings.{Environment}.json` is committed; `secrets.{Environment}.json` is gitignored and holds
-the TimeTracking connection string (see "Set up secrets" below). Environments are **Test** (local dev
-and the test server) and **Production**. Auth is OIDC against Leobit IdentityServer, with two
-policies: `Policies.Default` and `Policies.Manage` (manage-only controller actions add
-`[Authorize(Policy = nameof(Policies.Manage))]`).
+the Employee API client secret and SMTP credentials (see "Set up secrets" below). Environments are **Test**
+(local dev and the test server) and **Production**. Auth is OIDC against Leobit IdentityServer. The
+authorization policies are defined in `LeoHR.Server/Shared/Extensions/Authentication/Policies.cs` and registered
+in `Program.cs`; `Policies.Default` (signed in) is also the fallback, so an endpoint is public only with
+`[AllowAnonymous]`.
 
 ## Domain model
 
@@ -81,16 +81,26 @@ onto the next promotion as **cloned** `EmployeeActivity` rows with `CarriedFromP
 These are per-promotion accounting artefacts, not activities the employee owns:
 
 - They are excluded everywhere an employee's own activities are listed or edited — the filter is
-  `CarriedFromPromotionId == null` (see `EmployeeActivitiesService`).
-- Deleting a promotion deletes its clones, so the `ON DELETE SET NULL` foreign key can't strip
-  `CarriedFromPromotionId` and turn them back into standalone activities.
+  `CarriedFromPromotionId == null` (see `EmployeeActivitiesService`, `EmployeeActivityData`).
+- When `MissingPromotionsJob` soft-deletes a leaver's promotion it deletes all its activities, clones included,
+  so the `ON DELETE SET NULL` foreign key can't strip `CarriedFromPromotionId` and turn clones back into
+  standalone activities.
+
+**The same flag also marks adopted activities.** When a new promotion is created,
+`PromotionActivitiesService.AdoptOrphanedAsync` moves the employee's pending (`SelfReported`) activities from a
+finished promotion onto it and sets `CarriedFromPromotionId` to the old promotion, so the promotion page shows
+them as carried (`PromotionMapper.IsCarriedOver`). These are real activities the employee owns, so:
+
+- the `CarriedFromPromotionId == null` filter above hides them from the employee's own list as well;
+- to exclude only clones, also check the status: a clone is always `Approved`, never `SelfReported` or `Planned`;
+- don't refuse a write on the flag alone, or adopted activities are refused too. `RevertApprovalAsync` currently
+  refuses any flagged row, so an adopted activity approved later can't be reverted.
 
 ## Prerequisites
 
 - [.NET 10 SDK](https://dotnet.microsoft.com/download)
 - [Node.js 20+](https://nodejs.org/)
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/)
-- Access to `leobit.database.windows.net` for the TimeTracking database (VPN or office network may be required)
 
 ## Getting started
 
@@ -108,11 +118,11 @@ This starts a local PostgreSQL instance (port 5432) and pgAdmin (port 8080) for 
 ### 3. Set up secrets
 
 Non-sensitive settings (`Logging`, `IdentityServer.Authority`, the LeoHR DB connection string) are stored in `appsettings.{Environment}.json` and committed to git.  
-Sensitive values (the TimeTracking connection string) are stored in **`secrets.{Environment}.json`** files — these are **gitignored** and must be created manually.
+Sensitive values (the Employee API client secret, SMTP credentials, and the LeoHR connection string outside local dev) are stored in **`secrets.{Environment}.json`** files — these are **gitignored** and must be created manually.
 
 #### Where to get credentials
 
-TimeTracking credentials are stored in the team password manager (TeamPass).  
+Credentials are stored in the team password manager (TeamPass).  
 If you don't have access, ask a teammate or the project lead.
 
 #### Create the files
@@ -124,20 +134,15 @@ Copy-Item LeoHR.Server\secrets.template.json LeoHR.Server\secrets.Test.json
 Copy-Item LeoHR.Server\secrets.template.json LeoHR.Server\secrets.Production.json
 ```
 
-Then open each file and fill in the TimeTracking connection string:
+Then open each file and fill in the real values (`secrets.template.json` shows every key):
 
 ```json
 {
-  "ConnectionStrings": {
-    "TimeTracking": "Server=...;Database=...;User ID=...;Password=...;MultipleActiveResultSets=True;TrustServerCertificate=True;"
-  }
+  "ConnectionStrings": { "LeoHr": "Host=...;Port=5432;Database=leohr;Username=...;Password=..." },
+  "EmployeeApi": { "Auth": { "ClientSecret": "..." } },
+  "Email": { "Credentials": { "Username": "...", "Password": "..." } }
 }
 ```
-
-| Secrets file | Environment | Database |
-|---|---|---|
-| `secrets.Test.json` | Local dev / Test server | LeobitTimetrackingTest |
-| `secrets.Production.json` | Production | LeobitTimetracking |
 
 The `LeoHr` connection string is already pre-configured in `appsettings.Test.json` and points to the local Docker container — no manual setup needed.
 
@@ -176,10 +181,10 @@ Then open `https://localhost:5002` in the browser.
 
 ## Environment summary
 
-| Environment | `ASPNETCORE_ENVIRONMENT` | Identity Server | Database |
+| Environment | `ASPNETCORE_ENVIRONMENT` | Identity Server | Employee API |
 |---|---|---|---|
-| Local dev / Test server | `Test` | test.identity.leobit.co | LeobitTimetrackingTest |
-| Production | `Production` | identity.leobit.co | LeobitTimetracking |
+| Local dev / Test server | `Test` | test.identity.leobit.co | test.api.employee.leobit.co |
+| Production | `Production` | identity.leobit.co | api.employee.leobit.co |
 
 ## Angular builds
 
